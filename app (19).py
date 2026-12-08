@@ -7,6 +7,7 @@ import re
 import numpy as np
 import pandas as pd
 import plotly.express as px
+import requests
 import streamlit as st
 
 
@@ -693,6 +694,247 @@ def build_excel(raw_df, combinations_df, gi_df, fsn_df, params) -> bytes:
     return output.getvalue()
 
 
+
+# ============================================================
+# GOOGLE SHEETS INTEGRATION
+# ============================================================
+GOOGLE_SHEETS_URL = (
+    "https://docs.google.com/spreadsheets/d/"
+    "14ySOyv4daIDG5ZE7Ok3zgUyOTQZkyvo7YAtDWP6l2_Y/edit"
+)
+
+def get_google_sheets_config():
+    """Ambil URL Web App dan token dari Streamlit Secrets."""
+    try:
+        config = st.secrets.get("google_sheets", {})
+        web_app_url = str(config.get("web_app_url", "")).strip()
+        api_token = str(config.get("api_token", "")).strip()
+    except Exception:
+        return None
+
+    if not web_app_url or not api_token:
+        return None
+
+    return {"web_app_url": web_app_url, "api_token": api_token}
+
+
+def _google_sheets_request(config, payload, timeout=180):
+    """Kirim satu permintaan ke Apps Script Web App."""
+    body = dict(payload)
+    body["token"] = config["api_token"]
+
+    try:
+        response = requests.post(
+            config["web_app_url"],
+            json=body,
+            timeout=timeout,
+            allow_redirects=True,
+        )
+    except requests.RequestException as exc:
+        raise RuntimeError(
+            "Tidak dapat terhubung ke Google Apps Script. "
+            f"Periksa URL Web App dan koneksi internet. Detail: {exc}"
+        )
+
+    if response.status_code != 200:
+        raise RuntimeError(
+            f"Google Apps Script mengembalikan HTTP {response.status_code}: "
+            f"{response.text[:500]}"
+        )
+
+    try:
+        result = response.json()
+    except ValueError:
+        raise RuntimeError(
+            "Respons Google Apps Script bukan JSON. Pastikan URL yang digunakan "
+            "adalah URL deployment Web App yang berakhiran /exec, bukan URL editor."
+        )
+
+    if not result.get("ok"):
+        raise RuntimeError(result.get("error", "Google Apps Script gagal memproses permintaan."))
+
+    return result
+
+
+def _to_sheets_value(value):
+    """Ubah nilai Pandas/NumPy menjadi tipe JSON yang aman untuk Google Sheets."""
+    if value is None:
+        return None
+
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+
+    if isinstance(value, (pd.Timestamp,)):
+        return value.strftime("%Y-%m-%d")
+
+    if hasattr(value, "isoformat") and not isinstance(value, (str, bytes)):
+        try:
+            return value.isoformat()
+        except Exception:
+            pass
+
+    if isinstance(value, (np.integer,)):
+        return int(value)
+
+    if isinstance(value, (np.floating,)):
+        return float(value)
+
+    if isinstance(value, (np.bool_,)):
+        return bool(value)
+
+    if isinstance(value, (int, float, bool, str)):
+        return value
+
+    return str(value)
+
+
+def _dataframe_to_sheets_rows(frame):
+    """Konversi DataFrame menjadi list dua dimensi untuk setValues()."""
+    if frame.empty:
+        return []
+    values = frame.astype(object).values.tolist()
+    return [[_to_sheets_value(value) for value in row] for row in values]
+
+
+def _send_dataframe_in_chunks(
+    config,
+    sheet_name,
+    frame,
+    first_data_row,
+    chunk_size=3000,
+    progress_callback=None,
+    completed_chunks=0,
+    total_chunks=1,
+):
+    """Tulis satu sheet secara bertahap agar payload tidak terlalu besar."""
+    if frame.empty:
+        return completed_chunks
+
+    rows = _dataframe_to_sheets_rows(frame)
+    for offset in range(0, len(rows), chunk_size):
+        chunk = rows[offset:offset + chunk_size]
+        start_row = first_data_row + offset
+
+        _google_sheets_request(
+            config,
+            {
+                "action": "write_chunk",
+                "sheet_name": sheet_name,
+                "start_row": start_row,
+                "values": chunk,
+            },
+        )
+
+        completed_chunks += 1
+        if progress_callback:
+            progress_callback(
+                min(completed_chunks / max(total_chunks, 1), 1.0),
+                f"Menyimpan {sheet_name}: {min(offset + len(chunk), len(rows)):,} / {len(rows):,} baris",
+            )
+
+    return completed_chunks
+
+
+def sync_results_to_google_sheets(
+    raw_df,
+    combinations_df,
+    gi_df,
+    fsn_df,
+    params,
+    progress_callback=None,
+):
+    """
+    Kirim empat tabel hasil dan parameter analisis ke template Google Sheets.
+    Header, judul, catatan, dan format template dipertahankan.
+    """
+    config = get_google_sheets_config()
+    if config is None:
+        raise RuntimeError(
+            "Integrasi Google Sheets belum dikonfigurasi. "
+            "Deploy Apps Script terlebih dahulu, lalu isi [google_sheets] "
+            "di Streamlit Cloud Secrets."
+        )
+
+    sheet_frames = [
+        ("Kombinasi_MP", combinations_df),
+        ("GI_Aggregat", gi_df),
+        ("FSN", fsn_df),
+        ("RAW_GI", raw_df),
+    ]
+
+    chunk_size = 3000
+    total_chunks = sum(
+        (len(frame) + chunk_size - 1) // chunk_size
+        for _, frame in sheet_frames
+    )
+    total_chunks = max(total_chunks, 1)
+
+    parameter_payload = {
+        "level_a_months": float(params["batas_a_bulan"]),
+        "days_per_month": int(params["hari_per_bulan"]),
+        "fast_limit": float(params["batas_fast"]),
+        "medium_limit": float(params["batas_medium"]),
+        "start_date": params["awal_periode"].strftime("%Y-%m-%d"),
+        "end_date": params["akhir_periode"].strftime("%Y-%m-%d"),
+        "period_months": int(params["periode_bulan"]),
+    }
+
+    if progress_callback:
+        progress_callback(0.0, "Menyiapkan template dan membersihkan hasil sebelumnya...")
+
+    begin_result = _google_sheets_request(
+        config,
+        {
+            "action": "begin_sync",
+            "parameters": parameter_payload,
+        },
+    )
+
+    data_rows = begin_result.get("data_start_rows", {})
+    completed = 0
+
+    for sheet_name, frame in sheet_frames:
+        if sheet_name not in data_rows:
+            raise RuntimeError(
+                f"Apps Script tidak mengembalikan posisi awal data untuk sheet {sheet_name}."
+            )
+
+        completed = _send_dataframe_in_chunks(
+            config=config,
+            sheet_name=sheet_name,
+            frame=frame,
+            first_data_row=int(data_rows[sheet_name]),
+            chunk_size=chunk_size,
+            progress_callback=progress_callback,
+            completed_chunks=completed,
+            total_chunks=total_chunks,
+        )
+
+    if progress_callback:
+        progress_callback(0.99, "Merapikan format dan menyelesaikan sinkronisasi...")
+
+    finish_result = _google_sheets_request(
+        config,
+        {
+            "action": "finish_sync",
+            "row_counts": {
+                "RAW_GI": int(len(raw_df)),
+                "Kombinasi_MP": int(len(combinations_df)),
+                "GI_Aggregat": int(len(gi_df)),
+                "FSN": int(len(fsn_df)),
+            },
+        },
+    )
+
+    if progress_callback:
+        progress_callback(1.0, "Sinkronisasi selesai.")
+
+    return finish_result
+
+
 # ============================================================
 # TAMPILAN DASHBOARD
 # ============================================================
@@ -709,8 +951,7 @@ st.markdown(
 with st.sidebar:
     st.header("Data Entry")
     st.caption(
-        "Upload RAW_GI untuk membentuk hasil analisis. Master kombinasi bawaan "
-        "project telah dihapus; master dari workbook sumber hanya digunakan jika diunggah."
+        "Upload RAW_GI untuk membentuk hasil analisis. Hasil dapat disimpan ke template Google Sheets melalui tab Google Sheets."
     )
     raw_upload = st.file_uploader(
         "Upload data mentah RAW_GI",
@@ -849,12 +1090,13 @@ class_counts = (
 )
 
 # Tab dashboard
-summary_tab, fsn_tab, aggregate_tab, raw_tab, download_tab = st.tabs([
+summary_tab, fsn_tab, aggregate_tab, raw_tab, download_tab, sheets_tab = st.tabs([
     "Ringkasan",
     "Analisis FSN",
     "GI Aggregat",
     "RAW_GI",
     "Download",
+    "Google Sheets",
 ])
 
 with summary_tab:
@@ -989,6 +1231,62 @@ with download_tab:
             type="primary",
         )
 
+with sheets_tab:
+    st.subheader("Simpan hasil ke Google Sheets")
+    st.write(
+        "Kirim hasil perhitungan langsung ke template Google Sheets yang sudah disiapkan. "
+        "Judul, header, catatan, dan sheet Parameter tetap dipertahankan. "
+        "Data lama pada area tabel hasil akan diganti dengan hasil analisis terbaru."
+    )
+    st.markdown(f"**Spreadsheet tujuan:** [{GOOGLE_SHEETS_URL}]({GOOGLE_SHEETS_URL})")
+
+    sheets_configured = get_google_sheets_config() is not None
+    if not sheets_configured:
+        st.warning(
+            "Integrasi belum aktif. Pasang kode Apps Script dari file Code.gs ke spreadsheet tujuan, "
+            "deploy sebagai Web App, lalu masukkan URL Web App dan token ke Streamlit Cloud → "
+            "Manage app → Settings → Secrets."
+        )
+    else:
+        st.success("Konfigurasi Google Sheets terdeteksi.")
+        confirm_sync = st.checkbox(
+            "Saya memahami bahwa data lama pada empat sheet hasil akan diganti dengan hasil analisis terbaru.",
+            value=False,
+            key="confirm_google_sheets_sync",
+        )
+        if st.button(
+            "Simpan hasil ke Google Sheets",
+            type="primary",
+            disabled=not confirm_sync,
+            key="save_results_to_google_sheets",
+        ):
+            progress = st.progress(0.0, text="Memulai sinkronisasi...")
+            try:
+                def update_sync_progress(value, message):
+                    progress.progress(float(value), text=message)
+
+                sync_summary = sync_results_to_google_sheets(
+                    raw_df=raw_result,
+                    combinations_df=combinations_result,
+                    gi_df=gi_result,
+                    fsn_df=fsn_result,
+                    params=parameters,
+                    progress_callback=update_sync_progress,
+                )
+                st.success(
+                    "Hasil analisis berhasil disimpan ke Google Sheets. "
+                    f"Baris RAW_GI: {len(raw_result):,}; "
+                    f"Kombinasi_MP: {len(combinations_result):,}; "
+                    f"GI_Aggregat: {len(gi_result):,}; FSN: {len(fsn_result):,}."
+                )
+                st.link_button("Buka Google Sheets", GOOGLE_SHEETS_URL)
+            except Exception as exc:
+                st.error(f"Sinkronisasi gagal: {exc}")
+                st.caption(
+                    "Jika gagal di tengah proses, periksa kembali isi sheet. "
+                    "Jalankan sinkronisasi ulang setelah memperbaiki penyebab error."
+                )
+
 st.divider()
 with st.expander("Rumus dan metode perhitungan yang digunakan"):
     st.markdown(
@@ -1027,6 +1325,6 @@ with st.expander("Rumus dan metode perhitungan yang digunakan"):
 
 st.caption(
     "Catatan metode: rumus diimplementasikan sebagai perhitungan Python dan hasilnya ditampilkan sebagai nilai. "
-    "Periode tanggal dipilih pada sidebar. Untuk mereproduksi seluruh spine workbook sumber, unggah workbook "
-    "asli pada kolom Master Kombinasi_MP agar kombinasi tanpa transaksi di RAW_GI tetap disertakan."
+    "Periode tanggal dipilih pada sidebar. Untuk mempertahankan kombinasi yang tidak pernah muncul di RAW_GI, "
+    "unggah workbook lengkap yang juga memiliki sheet Kombinasi_MP."
 )
