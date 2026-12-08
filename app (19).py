@@ -43,6 +43,22 @@ RAW_COLUMNS = [
     "Nilai GI (Rp)",
 ]
 
+INVENTORY_COLUMNS = [
+    "Material",
+    "Deskripsi Material",
+    "Plant",
+    "Nama Plant",
+]
+
+INVENTORY_ALIASES = {
+    "Material": ["material", "materialcode", "kode material"],
+    "Deskripsi Material": [
+        "deskripsimaterial", "materialdescription", "description", "materialdesc"
+    ],
+    "Plant": ["plant", "plantcode", "kodeplant"],
+    "Nama Plant": ["namaplant", "plantname", "plantdescription"],
+}
+
 ALIASES = {
     "Material": ["material", "materialcode", "kode material"],
     "Deskripsi Material": [
@@ -108,6 +124,23 @@ def find_column_mapping(columns) -> dict[str, str] | None:
         candidates = [normalize_header(canonical)] + [normalize_header(a) for a in aliases]
         found = next((normalized[x] for x in candidates if x in normalized), None)
         if found is None:
+            return None
+        mapping[canonical] = found
+
+    return mapping
+
+
+def find_inventory_column_mapping(columns) -> dict[str, str | None] | None:
+    """Petakan empat kolom master Inventory; Material dan Plant wajib."""
+    normalized = {normalize_header(col): col for col in columns}
+    mapping: dict[str, str | None] = {}
+
+    for canonical, aliases in INVENTORY_ALIASES.items():
+        candidates = [normalize_header(canonical)] + [
+            normalize_header(alias) for alias in aliases
+        ]
+        found = next((normalized[item] for item in candidates if item in normalized), None)
+        if found is None and canonical in {"Material", "Plant"}:
             return None
         mapping[canonical] = found
 
@@ -184,6 +217,37 @@ def read_excel_with_header_detection(file_bytes: bytes, required: bool = True, m
     raise ValueError(
         "Header tidak ditemukan. Pastikan file memiliki kolom yang dibutuhkan "
         "atau unggah workbook dengan sheet RAW_GI."
+    )
+
+
+def read_inventory_from_workbook(file_bytes: bytes) -> pd.DataFrame:
+    """
+    Baca hanya worksheet bernama Inventory dari workbook yang sama dengan RAW_GI.
+    Jika sheet tidak tersedia, kembalikan DataFrame kosong.
+    """
+    try:
+        xls = pd.ExcelFile(BytesIO(file_bytes), engine="openpyxl")
+    except Exception as exc:
+        raise ValueError(f"Workbook Inventory tidak dapat dibuka: {exc}")
+
+    if "Inventory" not in xls.sheet_names:
+        return pd.DataFrame(columns=INVENTORY_COLUMNS)
+
+    for header in [0, 3, 2, 1, 4]:
+        try:
+            preview = pd.read_excel(
+                xls, sheet_name="Inventory", header=header, nrows=5, engine="openpyxl"
+            )
+            if find_inventory_column_mapping(preview.columns):
+                return pd.read_excel(
+                    xls, sheet_name="Inventory", header=header, engine="openpyxl"
+                )
+        except Exception:
+            continue
+
+    raise ValueError(
+        'Sheet "Inventory" ditemukan, tetapi header Material dan Plant tidak ditemukan. '
+        "Pastikan sheet memiliki kolom Material, Deskripsi Material, Plant, dan Nama Plant."
     )
 
 
@@ -289,6 +353,52 @@ def normalize_raw(raw: pd.DataFrame) -> pd.DataFrame:
     return data
 
 
+def normalize_inventory(inventory: pd.DataFrame | None) -> pd.DataFrame:
+    """Bersihkan data Inventory tanpa menghapus baris valid dari sumber."""
+    if inventory is None or inventory.empty:
+        return pd.DataFrame(columns=INVENTORY_COLUMNS)
+
+    mapping = find_inventory_column_mapping(inventory.columns)
+    if not mapping:
+        raise ValueError(
+            "Sheet Inventory wajib memiliki kolom Material dan Plant. "
+            "Kolom Deskripsi Material dan Nama Plant dapat dikosongkan."
+        )
+
+    output = {}
+    for canonical in INVENTORY_COLUMNS:
+        source = mapping.get(canonical)
+        output[canonical] = inventory[source] if source is not None else ""
+
+    data = pd.DataFrame(output).dropna(how="all").copy()
+    for col in INVENTORY_COLUMNS:
+        data[col] = data[col].map(clean_text)
+
+    invalid_key = data["Material"].eq("") | data["Plant"].eq("")
+    if invalid_key.any():
+        examples = data.loc[invalid_key, INVENTORY_COLUMNS].head(5)
+        raise ValueError(
+            f"Sheet Inventory memiliki {int(invalid_key.sum()):,} baris tanpa Material atau Plant. "
+            "Perbaiki data tersebut sebelum diproses. Contoh:\\n"
+            + examples.to_string(index=False)
+        )
+
+    return data[INVENTORY_COLUMNS].reset_index(drop=True)
+
+
+def load_inventory(raw_upload=None) -> tuple[pd.DataFrame, str]:
+    """Ambil worksheet Inventory dari workbook yang sama dengan RAW_GI."""
+    if raw_upload is None or Path(raw_upload.name).suffix.lower() != ".xlsx":
+        return pd.DataFrame(columns=INVENTORY_COLUMNS), "Sheet Inventory tidak tersedia"
+
+    inventory_raw = read_inventory_from_workbook(raw_upload.getvalue())
+    if inventory_raw.empty:
+        return pd.DataFrame(columns=INVENTORY_COLUMNS), "Sheet Inventory tidak ditemukan"
+
+    inventory = normalize_inventory(inventory_raw)
+    return inventory, f"Sheet Inventory dari {raw_upload.name}"
+
+
 def normalize_master(master: pd.DataFrame) -> pd.DataFrame:
     if master is None or master.empty:
         return pd.DataFrame(columns=["Material", "Plant", "Nama Plant", "Deskripsi Material"])
@@ -384,6 +494,7 @@ def calculate_results(
     fast_limit: float,
     medium_limit: float,
     level_a_months: float,
+    inventory_input: pd.DataFrame | None = None,
 ):
     # Sesuai RAW_GI Excel, data dianalisis dalam rentang tanggal terpilih.
     raw = raw_input.loc[
@@ -419,22 +530,40 @@ def calculate_results(
         }
     )
 
-    # Master adalah spine analisis. Semua kombinasi lama dipertahankan.
-    # Kombinasi baru yang muncul di RAW_GI otomatis ditambahkan.
+    # Inventory menjadi sumber master tambahan. Urutan prioritas metadata:
+    # master Kombinasi_MP (jika ada), Inventory, lalu metadata dari RAW_GI.
     master = normalize_master(master_input)
-    combinations = pd.concat([master, raw_meta], ignore_index=True)
+    inventory = normalize_inventory(inventory_input)
+    inventory_meta = normalize_master(inventory)
+
+    combinations = pd.concat(
+        [master, inventory_meta, raw_meta],
+        ignore_index=True,
+    )
     combinations = combinations.drop_duplicates(
         subset=["Material", "Plant"], keep="first"
     ).copy()
 
-    # Isi metadata master yang kosong dari transaksi RAW_GI.
-    raw_meta_index = raw_meta.set_index(["Material", "Plant"])
-    for col in ["Nama Plant", "Deskripsi Material"]:
-        lookup = raw_meta_index[col]
-        blank = combinations[col].eq("")
-        if blank.any():
-            idx = pd.MultiIndex.from_frame(combinations.loc[blank, ["Material", "Plant"]])
-            combinations.loc[blank, col] = lookup.reindex(idx).fillna("").to_numpy()
+    # Isi metadata yang kosong dari Inventory terlebih dahulu, lalu RAW_GI.
+    metadata = pd.concat([inventory_meta, raw_meta], ignore_index=True)
+    if not metadata.empty:
+        metadata = metadata.groupby(
+            ["Material", "Plant"], as_index=False, sort=False
+        ).agg({
+            "Nama Plant": first_nonempty,
+            "Deskripsi Material": first_nonempty,
+        })
+        metadata_index = metadata.set_index(["Material", "Plant"])
+
+        for col in ["Nama Plant", "Deskripsi Material"]:
+            blank = combinations[col].eq("")
+            if blank.any():
+                idx = pd.MultiIndex.from_frame(
+                    combinations.loc[blank, ["Material", "Plant"]]
+                )
+                combinations.loc[blank, col] = (
+                    metadata_index[col].reindex(idx).fillna("").to_numpy()
+                )
 
     combinations = combinations.sort_values(
         ["Material", "Plant"], kind="stable"
@@ -559,6 +688,7 @@ def calculate_results(
     combinations_output = combinations[[
         "Material", "Plant", "Nama Plant", "Deskripsi Material", "Material^^Plant"
     ]].copy()
+    inventory_output = inventory[INVENTORY_COLUMNS].copy()
 
     parameters = {
         "awal_periode": start_date,
@@ -570,13 +700,13 @@ def calculate_results(
         "batas_a_bulan": level_a_months,
     }
 
-    return raw_output, combinations_output, gi_aggregate, fsn, parameters
+    return raw_output, inventory_output, combinations_output, gi_aggregate, fsn, parameters
 
 
 # ============================================================
 # EXPORT EXCEL
 # ============================================================
-def build_excel(raw_df, combinations_df, gi_df, fsn_df, params) -> bytes:
+def build_excel(raw_df, inventory_df, combinations_df, gi_df, fsn_df, params) -> bytes:
     output = BytesIO()
     parameter_df = pd.DataFrame([
         ["Batas Tingkat A (bulan)", params["batas_a_bulan"], "Ambang interval untuk klasifikasi FSN"],
@@ -684,6 +814,14 @@ def build_excel(raw_df, combinations_df, gi_df, fsn_df, params) -> bytes:
         ws.set_column("G:G", 16, date_fmt)
         ws.set_column("H:H", 14, number_fmt)
         ws.set_column("I:I", 20, currency_fmt)
+
+        # Inventory mentah: dipertahankan sebagai sumber master Material + Plant.
+        write_sheet(
+            "Inventory", inventory_df, 4,
+            "Inventory - Data Master Material dan Plant",
+            "Data master Inventory. Pasangan Material + Plant digabungkan dengan RAW_GI untuk membentuk Kombinasi_MP.",
+            [20, 48, 14, 36],
+        )
 
         workbook.set_properties({
             "title": "Kertas Kerja Penggolongan Pola Pergerakan",
@@ -818,7 +956,7 @@ def _send_dataframe_in_chunks(
         chunk = rows[offset:offset + chunk_size]
         start_row = first_data_row + offset
 
-        _google_sheets_request(
+        write_result = _google_sheets_request(
             config,
             {
                 "action": "write_chunk",
@@ -827,6 +965,13 @@ def _send_dataframe_in_chunks(
                 "values": chunk,
             },
         )
+        rows_written = int(write_result.get("rows_written", 0))
+        if rows_written != len(chunk):
+            raise RuntimeError(
+                f"Verifikasi penulisan {sheet_name} gagal: "
+                f"seharusnya {len(chunk):,} baris, tetapi Apps Script melaporkan "
+                f"{rows_written:,} baris."
+            )
 
         completed_chunks += 1
         if progress_callback:
@@ -840,6 +985,7 @@ def _send_dataframe_in_chunks(
 
 def sync_results_to_google_sheets(
     raw_df,
+    inventory_df,
     combinations_df,
     gi_df,
     fsn_df,
@@ -847,7 +993,7 @@ def sync_results_to_google_sheets(
     progress_callback=None,
 ):
     """
-    Kirim empat tabel hasil dan parameter analisis ke template Google Sheets.
+    Kirim lima tabel data dan parameter analisis ke template Google Sheets.
     Header, judul, catatan, dan format template dipertahankan.
     """
     config = get_google_sheets_config()
@@ -859,10 +1005,11 @@ def sync_results_to_google_sheets(
         )
 
     sheet_frames = [
+        ("RAW_GI", raw_df),
+        ("Inventory", inventory_df),
         ("Kombinasi_MP", combinations_df),
         ("GI_Aggregat", gi_df),
         ("FSN", fsn_df),
-        ("RAW_GI", raw_df),
     ]
 
     chunk_size = 3000
@@ -922,6 +1069,7 @@ def sync_results_to_google_sheets(
             "action": "finish_sync",
             "row_counts": {
                 "RAW_GI": int(len(raw_df)),
+                "Inventory": int(len(inventory_df)),
                 "Kombinasi_MP": int(len(combinations_df)),
                 "GI_Aggregat": int(len(gi_df)),
                 "FSN": int(len(fsn_df)),
@@ -951,15 +1099,17 @@ st.markdown(
 with st.sidebar:
     st.header("Data Entry")
     st.caption(
-        "Upload RAW_GI untuk membentuk hasil analisis. Hasil dapat disimpan ke template Google Sheets melalui tab Google Sheets."
+        "Upload workbook Excel yang memuat sheet RAW_GI dan Inventory. "
+        "Keduanya dibaca otomatis untuk membentuk Kombinasi_MP dan hasil analisis."
     )
     raw_upload = st.file_uploader(
-        "Upload data mentah RAW_GI",
+        "Upload workbook RAW_GI + Inventory",
         type=["xlsx", "csv"],
         help=(
-            "Wajib memuat sembilan kolom RAW_GI. Jika file Excel juga memiliki "
-            "sheet Kombinasi_MP, aplikasi akan membacanya otomatis sebagai master "
-            "agar kombinasi tanpa transaksi tetap dipertahankan."
+            "Sheet RAW_GI wajib memiliki sembilan kolom transaksi. "
+            "Jika workbook memiliki sheet Inventory dengan kolom Material, "
+            "Deskripsi Material, Plant, dan Nama Plant, data tersebut otomatis "
+            "ditambahkan ke master Kombinasi_MP. Sheet Inventory boleh tidak tersedia."
         ),
     )
     st.divider()
@@ -971,16 +1121,24 @@ with st.sidebar:
     st.caption("Formula klasifikasi mengikuti formula FSN pada workbook sumber. Batas Tingkat A digunakan untuk menghitung batas interval 3x dan 6x.")
 
 if raw_upload is None:
-    st.info("Unggah file RAW_GI untuk memulai analisis. Kamu dapat mengunggah CSV dengan header di baris pertama atau workbook Excel yang memiliki sheet RAW_GI.")
-    st.markdown("**Kolom wajib:**")
+    st.info(
+        "Unggah workbook Excel yang memiliki sheet RAW_GI dan, bila tersedia, "
+        "sheet Inventory. CSV RAW_GI juga tetap didukung."
+    )
+    st.markdown("**Kolom wajib RAW_GI:**")
     st.code(" | ".join(RAW_COLUMNS), language="text")
-    st.markdown("**Alur aplikasi:** Upload RAW_GI → Validasi → Agregasi GI → Klasifikasi FSN → Download Excel.")
+    st.markdown("**Kolom Inventory:**")
+    st.code(" | ".join(INVENTORY_COLUMNS), language="text")
+    st.markdown(
+        "**Alur:** RAW_GI + Inventory → Kombinasi_MP → GI_Aggregat → FSN → Google Sheets."
+    )
     st.stop()
 
 try:
-    with st.spinner("Membaca dan memvalidasi data mentah..."):
+    with st.spinner("Membaca dan memvalidasi RAW_GI serta Inventory..."):
         raw_uploaded_df = read_uploaded_table(raw_upload, required=True, master=False)
         raw_input_df = normalize_raw(raw_uploaded_df)
+        inventory_input_df, inventory_source = load_inventory(raw_upload)
 except Exception as exc:
     st.error(str(exc))
     st.stop()
@@ -1028,9 +1186,17 @@ except Exception as exc:
 
 try:
     with st.spinner("Menghitung status GI, agregasi, dan klasifikasi FSN..."):
-        raw_result, combinations_result, gi_result, fsn_result, parameters = calculate_results(
+        (
+            raw_result,
+            inventory_result,
+            combinations_result,
+            gi_result,
+            fsn_result,
+            parameters,
+        ) = calculate_results(
             raw_input=raw_input_df,
             master_input=master_df,
+            inventory_input=inventory_input_df,
             start_date=start_date,
             end_date=end_date,
             period_months=int(period_months),
@@ -1046,24 +1212,36 @@ except Exception as exc:
 raw_combinations = raw_result[["Material", "Plant"]].drop_duplicates().shape[0]
 master_missing_raw = max(0, len(combinations_result) - raw_combinations)
 
-if master_df.empty:
+inventory_pair_count = (
+    inventory_result[["Material", "Plant"]].drop_duplicates().shape[0]
+    if not inventory_result.empty else 0
+)
+
+if not inventory_result.empty:
+    st.success(
+        f"Inventory aktif: {len(inventory_result):,} baris sumber dan "
+        f"{inventory_pair_count:,} pasangan unik. "
+        f"Master Kombinasi_MP menggabungkan Inventory, RAW_GI, "
+        f"serta master Kombinasi_MP bila tersedia. Sumber Inventory: {inventory_source}."
+    )
+elif not master_df.empty:
     st.info(
-        f"Kombinasi_MP dibentuk dinamis dari seluruh pasangan unik Material + Plant "
-        f"pada seluruh file RAW_GI. Tidak ada master kombinasi bawaan dari project. "
-        f"Sumber: {master_source}. Kombinasi yang sama sekali tidak muncul di file "
-        f"RAW_GI hanya dapat diketahui jika sheet Kombinasi_MP dari workbook sumber diunggah."
+        f"Sheet Inventory tidak ditemukan atau kosong. Master Kombinasi_MP tetap "
+        f"menggunakan {len(master_df):,} kombinasi dari {master_source}, lalu "
+        "ditambah seluruh pasangan unik RAW_GI."
     )
 else:
-    st.success(
-        f"Master kombinasi aktif: {len(master_df):,} kombinasi. "
-        f"Sumber: {master_source}. Kombinasi baru dari RAW_GI tetap ditambahkan, "
-        f"dan kombinasi master tanpa transaksi tetap dipertahankan."
+    st.info(
+        "Sheet Inventory tidak ditemukan atau kosong. Kombinasi_MP tetap dibentuk "
+        "dari seluruh pasangan unik RAW_GI. Untuk memasukkan material yang tidak "
+        "pernah muncul pada RAW_GI, unggah workbook yang memiliki sheet Inventory."
     )
 
 st.caption(
-    f"File: {raw_upload.name} · Baris transaksi dianalisis: {len(raw_result):,} · "
+    f"File: {raw_upload.name} · Transaksi RAW_GI dianalisis: {len(raw_result):,} · "
+    f"Baris Inventory: {len(inventory_result):,} · "
     f"Kombinasi Material + Plant: {len(combinations_result):,} · "
-    f"Rentang: {start_date:%d/%m/%Y}–{end_date:%d/%m/%Y} · "
+    f"Rentang GI: {start_date:%d/%m/%Y}–{end_date:%d/%m/%Y} · "
     f"Periode: {period_months} bulan"
 )
 
@@ -1074,12 +1252,13 @@ cancelled_count = int(raw_result["Status GI"].eq(CANCELLED_STATUS).sum())
 material_count = int(combinations_result["Material"].nunique())
 plant_count = int(combinations_result["Plant"].nunique())
 
-m1, m2, m3, m4, m5 = st.columns(5)
+m1, m2, m3, m4, m5, m6 = st.columns(6)
 m1.metric("Total Transaksi GI", f"{len(raw_result):,}")
-m2.metric("Material", f"{material_count:,}")
-m3.metric("Kombinasi Material-Plant", f"{len(combinations_result):,}")
-m4.metric("GI Real", f"{real_count:,}")
-m5.metric("Reversal Matched", f"{reversal_count:,}")
+m2.metric("Data Inventory", f"{len(inventory_result):,}")
+m3.metric("Material", f"{material_count:,}")
+m4.metric("Kombinasi Material-Plant", f"{len(combinations_result):,}")
+m5.metric("GI Real", f"{real_count:,}")
+m6.metric("Reversal Matched", f"{reversal_count:,}")
 
 class_counts = (
     fsn_result["Pola Pergerakan Final (F/M/S/N)"]
@@ -1090,11 +1269,12 @@ class_counts = (
 )
 
 # Tab dashboard
-summary_tab, fsn_tab, aggregate_tab, raw_tab, download_tab, sheets_tab = st.tabs([
+summary_tab, fsn_tab, aggregate_tab, raw_tab, inventory_tab, download_tab, sheets_tab = st.tabs([
     "Ringkasan",
     "Analisis FSN",
     "GI Aggregat",
     "RAW_GI",
+    "Inventory",
     "Download",
     "Google Sheets",
 ])
@@ -1202,22 +1382,63 @@ with raw_tab:
         mime="text/csv",
     )
 
+with inventory_tab:
+    st.subheader("Data Mentah Inventory")
+    st.caption(
+        "Inventory dipertahankan sebagai sumber master Material + Plant. "
+        "Data ini tidak dihitung sebagai transaksi Goods Issue."
+    )
+    if inventory_result.empty:
+        st.info("Workbook yang diunggah tidak memiliki sheet Inventory.")
+    else:
+        inventory_search = st.text_input(
+            "Cari Material / Deskripsi pada Inventory",
+            key="inventory_search",
+        )
+        view_inventory = inventory_result
+        if inventory_search:
+            q = inventory_search.strip().lower()
+            view_inventory = view_inventory[
+                view_inventory["Material"].str.lower().str.contains(q, na=False)
+                | view_inventory["Deskripsi Material"].str.lower().str.contains(q, na=False)
+            ]
+        st.caption(
+            f"Menampilkan maksimal 5.000 dari {len(view_inventory):,} baris Inventory."
+        )
+        st.dataframe(
+            view_inventory.head(5000),
+            use_container_width=True,
+            hide_index=True,
+            height=520,
+        )
+        st.download_button(
+            "Download Inventory (CSV)",
+            data=view_inventory.to_csv(index=False).encode("utf-8-sig"),
+            file_name="inventory_processed.csv",
+            mime="text/csv",
+        )
+
 with download_tab:
     st.subheader("Unduh Workbook Analisis")
     st.write(
-        "Workbook Excel berisi lima sheet: Parameter, FSN, GI_Aggregat, "
-        "Kombinasi_MP, dan RAW_GI. Perhitungan mengikuti formula workbook sumber. "
-        "Jika master tidak diunggah, Kombinasi_MP dibentuk dari pasangan unik Material + Plant "
-        "di seluruh file RAW_GI."
+        "Workbook Excel berisi enam sheet: Parameter, FSN, GI_Aggregat, "
+        "Kombinasi_MP, RAW_GI, dan Inventory. Inventory digabungkan dengan RAW_GI "
+        "untuk membentuk seluruh pasangan unik Material + Plant."
     )
     st.info(
-        f"Workbook akan berisi {len(raw_result):,} transaksi RAW_GI dan "
+        f"Workbook akan berisi {len(raw_result):,} transaksi RAW_GI, "
+        f"{len(inventory_result):,} baris Inventory, dan "
         f"{len(combinations_result):,} kombinasi Material + Plant."
     )
     if st.button("Buat workbook Excel", type="primary"):
         with st.spinner("Menyusun workbook Excel. Proses dapat memerlukan beberapa saat untuk data besar..."):
             st.session_state["excel_export_bytes"] = build_excel(
-                raw_result, combinations_result, gi_result, fsn_result, parameters
+                raw_result,
+                inventory_result,
+                combinations_result,
+                gi_result,
+                fsn_result,
+                parameters,
             )
             st.session_state["excel_export_name"] = "Kertas_Kerja_Penggolongan_Pola_Pergerakan.xlsx"
         st.success("Workbook berhasil dibuat. Klik tombol unduh di bawah.")
@@ -1234,9 +1455,9 @@ with download_tab:
 with sheets_tab:
     st.subheader("Simpan hasil ke Google Sheets")
     st.write(
-        "Kirim hasil perhitungan langsung ke template Google Sheets yang sudah disiapkan. "
-        "Judul, header, catatan, dan sheet Parameter tetap dipertahankan. "
-        "Data lama pada area tabel hasil akan diganti dengan hasil analisis terbaru."
+        "Kirim RAW_GI, Inventory, Kombinasi_MP, GI_Aggregat, dan FSN ke template "
+        "Google Sheets. Judul, header, catatan, format template, dan parameter lain "
+        "tetap dipertahankan. Data lama pada lima sheet data akan diganti dengan hasil terbaru."
     )
     st.markdown(f"**Spreadsheet tujuan:** [{GOOGLE_SHEETS_URL}]({GOOGLE_SHEETS_URL})")
 
@@ -1250,7 +1471,7 @@ with sheets_tab:
     else:
         st.success("Konfigurasi Google Sheets terdeteksi.")
         confirm_sync = st.checkbox(
-            "Saya memahami bahwa data lama pada empat sheet hasil akan diganti dengan hasil analisis terbaru.",
+            "Saya memahami bahwa data lama pada lima sheet data (RAW_GI, Inventory, Kombinasi_MP, GI_Aggregat, dan FSN) akan diganti dengan hasil analisis terbaru.",
             value=False,
             key="confirm_google_sheets_sync",
         )
@@ -1267,6 +1488,7 @@ with sheets_tab:
 
                 sync_summary = sync_results_to_google_sheets(
                     raw_df=raw_result,
+                    inventory_df=inventory_result,
                     combinations_df=combinations_result,
                     gi_df=gi_result,
                     fsn_df=fsn_result,
@@ -1276,6 +1498,7 @@ with sheets_tab:
                 st.success(
                     "Hasil analisis berhasil disimpan ke Google Sheets. "
                     f"Baris RAW_GI: {len(raw_result):,}; "
+                    f"Inventory: {len(inventory_result):,}; "
                     f"Kombinasi_MP: {len(combinations_result):,}; "
                     f"GI_Aggregat: {len(gi_result):,}; FSN: {len(fsn_result):,}."
                 )
@@ -1298,11 +1521,16 @@ with st.expander("Rumus dan metode perhitungan yang digunakan"):
           selain itu `Cancelled by reversal`.
         - Jumlah Match = jumlah baris pada GI_Aggregat dengan Match Key yang sama.
 
+        **Inventory**
+        - Dibaca otomatis dari worksheet `Inventory` pada workbook yang sama dengan RAW_GI.
+        - Empat kolom sumber: Material, Deskripsi Material, Plant, dan Nama Plant.
+        - Data Inventory ditulis kembali ke sheet `Inventory` Google Sheets sebagai data mentah yang telah dinormalisasi.
+        - Inventory bukan transaksi GI karena tidak memiliki Movement Type, Posting Date, Qty GI, atau Nilai GI.
+
         **Kombinasi_MP**
-        - Jika master workbook diunggah, semua pasangan Material + Plant pada sheet `Kombinasi_MP` dipertahankan.
-        - Pasangan baru dari RAW_GI ditambahkan tanpa duplikasi.
-        - Jika master tidak diunggah, daftar dibentuk dari pasangan unik Material + Plant pada seluruh file RAW_GI.
-        - Pasangan yang tidak pernah muncul pada RAW_GI hanya dapat dimasukkan jika tersedia pada master workbook.
+        - Spine analisis merupakan gabungan pasangan Material + Plant dari master `Kombinasi_MP` (jika tersedia), Inventory, dan seluruh RAW_GI.
+        - Pasangan Material + Plant dideduplikasi; metadata diprioritaskan dari master, lalu Inventory, lalu RAW_GI.
+        - Kombinasi Inventory yang tidak memiliki transaksi GI tetap masuk GI_Aggregat dan FSN dengan nilai transaksi/frekuensi nol sehingga diklasifikasikan Non Moving.
 
         **GI_Aggregat**
         - Jumlah Transaksi GI = `COUNTIFS(Material, Material baris, Plant, Plant baris)`.
@@ -1325,6 +1553,6 @@ with st.expander("Rumus dan metode perhitungan yang digunakan"):
 
 st.caption(
     "Catatan metode: rumus diimplementasikan sebagai perhitungan Python dan hasilnya ditampilkan sebagai nilai. "
-    "Periode tanggal dipilih pada sidebar. Untuk mempertahankan kombinasi yang tidak pernah muncul di RAW_GI, "
-    "unggah workbook lengkap yang juga memiliki sheet Kombinasi_MP."
+    "Periode tanggal dipilih pada sidebar. Kombinasi Material + Plant yang tidak pernah muncul di RAW_GI "
+    "tetap dipertahankan apabila tersedia pada sheet Inventory atau master Kombinasi_MP."
 )
