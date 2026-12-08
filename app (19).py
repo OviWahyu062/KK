@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from io import BytesIO
+import json
 from pathlib import Path
 import re
+import time
 
 import numpy as np
 import pandas as pd
@@ -494,6 +496,11 @@ def calculate_results(
     fast_limit: float,
     medium_limit: float,
     level_a_months: float,
+    abc_a_cumulative: float,
+    abc_b_cumulative: float,
+    level_b_months: float,
+    cost_per_order: float,
+    holding_cost_rate: float,
     inventory_input: pd.DataFrame | None = None,
 ):
     # Sesuai RAW_GI Excel, data dianalisis dalam rentang tanggal terpilih.
@@ -698,6 +705,11 @@ def calculate_results(
         "batas_fast": fast_limit,
         "batas_medium": medium_limit,
         "batas_a_bulan": level_a_months,
+        "batas_b_bulan": level_b_months,
+        "abc_a_kumulatif": abc_a_cumulative,
+        "abc_b_kumulatif": abc_b_cumulative,
+        "biaya_pemesanan": cost_per_order,
+        "biaya_penyimpanan": holding_cost_rate,
     }
 
     return raw_output, inventory_output, combinations_output, gi_aggregate, fsn, parameters
@@ -708,15 +720,6 @@ def calculate_results(
 # ============================================================
 def build_excel(raw_df, inventory_df, combinations_df, gi_df, fsn_df, params) -> bytes:
     output = BytesIO()
-    parameter_df = pd.DataFrame([
-        ["Batas Tingkat A (bulan)", params["batas_a_bulan"], "Ambang interval untuk klasifikasi FSN"],
-        ["Hari per bulan", params["hari_per_bulan"], "Konversi hari ke bulan"],
-        ["Batas bawah frekuensi Fast Moving (kali/tahun)", params["batas_fast"], "Fast Moving jika frekuensi lebih besar dari nilai ini dan interval memenuhi batas"],
-        ["Batas bawah frekuensi Medium Moving (kali/tahun)", params["batas_medium"], "Medium Moving jika frekuensi minimal sebesar nilai ini dan interval memenuhi batas"],
-        ["Awal periode data GI", params["awal_periode"], "Batas tanggal analisis"],
-        ["Akhir periode data GI", params["akhir_periode"], "Batas tanggal analisis"],
-        ["Lama periode observasi (bulan)", params["periode_bulan"], "Digunakan untuk menghitung frekuensi GI tahunan"],
-    ], columns=["Parameter", "Nilai", "Keterangan"])
 
     with pd.ExcelWriter(
         output,
@@ -757,17 +760,108 @@ def build_excel(raw_df, inventory_df, combinations_df, gi_df, fsn_df, params) ->
             ws.hide_gridlines(2)
             return ws
 
-        # Parameter
-        parameter_df.to_excel(writer, sheet_name="Parameter", startrow=9, index=False)
-        ws = writer.sheets["Parameter"]
+        # Parameter: struktur mengikuti sheet Parameter pada workbook sumber.
+        ws = workbook.add_worksheet("Parameter")
+        section_fmt = workbook.add_format({
+            "bold": True, "bg_color": "D9E2F3", "font_color": "17365D",
+            "valign": "vcenter", "border": 1
+        })
+        yellow_num_fmt = workbook.add_format({
+            "bg_color": "FFFF00", "border": 1, "num_format": "0.00"
+        })
+        yellow_int_fmt = workbook.add_format({
+            "bg_color": "FFFF00", "border": 1, "num_format": "0"
+        })
+        yellow_pct_fmt = workbook.add_format({
+            "bg_color": "FFFF00", "border": 1, "num_format": "0.0%"
+        })
+        yellow_currency_fmt = workbook.add_format({
+            "bg_color": "FFFF00", "border": 1, "num_format": '"Rp" #,##0.00'
+        })
+        auto_fmt = workbook.add_format({
+            "bg_color": "E7E6E6", "border": 1, "font_color": "404040"
+        })
+        auto_date_fmt = workbook.add_format({
+            "bg_color": "E7E6E6", "border": 1, "num_format": "dd/mm/yyyy"
+        })
+        auto_int_fmt = workbook.add_format({
+            "bg_color": "E7E6E6", "border": 1, "num_format": "0"
+        })
+        label_fmt = workbook.add_format({"border": 1, "valign": "vcenter"})
+        desc_fmt = workbook.add_format({
+            "border": 1, "font_color": "666666", "italic": True,
+            "text_wrap": True, "valign": "vcenter"
+        })
+        service_note_fmt = workbook.add_format({
+            "border": 1, "font_color": "666666", "text_wrap": True,
+            "valign": "vcenter"
+        })
+
         ws.merge_range(6, 0, 6, 2, "Parameter Kertas Kerja Persediaan", title_fmt)
-        ws.merge_range(7, 0, 7, 2, "Parameter analisis dapat disesuaikan melalui sidebar dashboard.", note_fmt)
-        ws.set_row(9, 30, header_fmt)
+        ws.merge_range(
+            7, 0, 7, 2,
+            "Ubah nilai input berwarna kuning. Bagian D mengikuti mekanisme Periode Data yang sudah ada pada dashboard.",
+            note_fmt
+        )
+        for col, heading in enumerate(["Parameter", "Nilai", "Keterangan"]):
+            ws.write(9, col, heading, header_fmt)
+        ws.set_row(9, 28)
+
+        parameter_sections = {
+            11: "A. Ambang Tingkat Pemakaian (ABC) - Tabel 6",
+            14: "B. Ambang Tingkat Ketersediaan (Lead Time) - Tabel 5",
+            18: "C. Ambang Pola Pergerakan (FSN) - Tabel 7",
+            21: "D. Periode Observasi Data GI (otomatis)",
+            26: "E. Parameter Perhitungan SS / ROP / EOQ / Max Stock / RO (Bab VIII)",
+        }
+        for row_num, section_title in parameter_sections.items():
+            ws.merge_range(row_num - 1, 0, row_num - 1, 2, section_title, section_fmt)
+            ws.set_row(row_num - 1, 22)
+
+        parameter_rows = [
+            (12, "Batas atas kumulatif % Tingkat A", params["abc_a_kumulatif"], "Kontribusi nilai pemakaian tahunan sampai batas ini => Tingkat A", yellow_num_fmt),
+            (13, "Batas atas kumulatif % Tingkat B", params["abc_b_kumulatif"], "Kontribusi nilai pemakaian tahunan di atas Tingkat A sampai batas ini => Tingkat B; sisanya => Tingkat C", yellow_num_fmt),
+            (15, "Batas Tingkat A (bulan)", params["batas_a_bulan"], "Waktu ketersediaan sampai dengan batas ini => Tingkat A", yellow_num_fmt),
+            (16, "Batas Tingkat B (bulan)", params["batas_b_bulan"], "Waktu ketersediaan di atas Tingkat A sampai batas ini => Tingkat B; di atasnya => Tingkat C", yellow_num_fmt),
+            (17, "Hari per bulan (konversi hari->bulan)", params["hari_per_bulan"], "Digunakan untuk mengonversi rata-rata Lead Time (hari) ke satuan bulan", yellow_int_fmt),
+            (19, "Batas bawah frekuensi Fast Moving (kali/tahun)", params["batas_fast"], "Frekuensi GI tahunan > nilai ini => Fast Moving", yellow_num_fmt),
+            (20, "Batas bawah frekuensi Medium Moving (kali/tahun)", params["batas_medium"], "Frekuensi GI tahunan >= nilai ini (dan <= batas Fast) => Medium Moving; < nilai ini => Slow Moving", yellow_num_fmt),
+            (22, "Awal periode data GI", params["awal_periode"], "Diturunkan otomatis dari rentang Posting Date yang dipilih", auto_date_fmt),
+            (23, "Akhir periode data GI", params["akhir_periode"], "Diturunkan otomatis dari rentang Posting Date yang dipilih", auto_date_fmt),
+            (24, "Lama periode observasi (bulan)", params["periode_bulan"], "Nilai default mengikuti rentang Posting Date; dipakai untuk annualisasi frekuensi GI", auto_int_fmt),
+        ]
+        for row_num, label, value, description, value_fmt in parameter_rows:
+            ws.write(row_num - 1, 0, label, label_fmt)
+            if row_num in (22, 23):
+                ws.write_datetime(row_num - 1, 1, pd.Timestamp(value).to_pydatetime(), value_fmt)
+            else:
+                ws.write(row_num - 1, 1, value, value_fmt)
+            ws.write(row_num - 1, 2, description, desc_fmt)
+            ws.set_row(row_num - 1, 28 if row_num in (13, 20) else 22)
+
+        # Service Factor tidak menjadi input manual; nilainya ditentukan dari target Service Level.
+        ws.write(26, 0, "Service Factor (z) - Safety Stock", label_fmt)
+        ws.merge_range(
+            26, 1, 26, 2,
+            "Ditentukan berdasarkan target Service Level sesuai kombinasi klasifikasi persediaan (DEV, Ketersediaan, Pemakaian, dan FSN), kemudian dikonversi menjadi Z-score distribusi normal standar.",
+            service_note_fmt
+        )
+        ws.set_row(26, 52)
+
+        ws.write(27, 0, "Biaya per Kali Pemesanan (K), dalam Rp", label_fmt)
+        ws.write_number(27, 1, params["biaya_pemesanan"], yellow_currency_fmt)
+        ws.write(27, 2, "Isi berdasarkan data Finance/Procurement (rata-rata biaya administrasi per PO). Nilai awal mengikuti template sumber.", desc_fmt)
+        ws.set_row(27, 34)
+
+        ws.write(28, 0, "Persentase Biaya Penyimpanan per Tahun (i)", label_fmt)
+        ws.write_number(28, 1, params["biaya_penyimpanan"], yellow_pct_fmt)
+        ws.write(28, 2, "Isi sebagai pecahan/fraksi, contoh 0,05 untuk 5% per tahun.", desc_fmt)
+        ws.set_row(28, 30)
+
+        ws.set_column("A:A", 54)
+        ws.set_column("B:B", 22)
+        ws.set_column("C:C", 92)
         ws.freeze_panes(10, 0)
-        ws.autofilter(9, 0, 9 + len(parameter_df), 2)
-        ws.set_column("A:A", 52)
-        ws.set_column("B:B", 18)
-        ws.set_column("C:C", 75)
         ws.hide_gridlines(2)
 
         # FSN
@@ -856,42 +950,115 @@ def get_google_sheets_config():
     return {"web_app_url": web_app_url, "api_token": api_token}
 
 
-def _google_sheets_request(config, payload, timeout=180):
-    """Kirim satu permintaan ke Apps Script Web App."""
+# Pengaturan pengiriman data besar.
+# 5.000 baris per request mengurangi jumlah panggilan HTTP dibanding 1.000,
+# sedangkan batas byte mencegah payload terlalu besar jika deskripsi panjang.
+GOOGLE_SHEETS_MAX_CHUNK_ROWS = 5000
+GOOGLE_SHEETS_MIN_CHUNK_ROWS = 250
+GOOGLE_SHEETS_MAX_PAYLOAD_BYTES = 4 * 1024 * 1024  # 4 MiB, konservatif
+GOOGLE_SHEETS_CONNECT_TIMEOUT = 30
+GOOGLE_SHEETS_READ_TIMEOUT = 240  # di bawah batas eksekusi Apps Script 6 menit
+GOOGLE_SHEETS_MAX_RETRIES = 3
+
+
+class GoogleSheetsTimeoutError(RuntimeError):
+    """Timeout khusus agar pengirim dapat mengecilkan ukuran chunk otomatis."""
+
+
+def _google_sheets_request(config, payload, timeout=None, max_attempts=None):
+    """Kirim JSON ke Apps Script dengan retry untuk gangguan sementara.
+
+    Untuk write_chunk, retry aman karena start_row tetap sama sehingga data
+    ditulis ulang pada rentang yang sama, bukan ditambahkan sebagai baris baru.
+    """
     body = dict(payload)
     body["token"] = config["api_token"]
 
-    try:
-        response = requests.post(
-            config["web_app_url"],
-            json=body,
-            timeout=timeout,
-            allow_redirects=True,
-        )
-    except requests.RequestException as exc:
-        raise RuntimeError(
-            "Tidak dapat terhubung ke Google Apps Script. "
-            f"Periksa URL Web App dan koneksi internet. Detail: {exc}"
-        )
+    timeout = timeout or GOOGLE_SHEETS_READ_TIMEOUT
+    max_attempts = max_attempts or GOOGLE_SHEETS_MAX_RETRIES
+    body_bytes = json.dumps(
+        body,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
 
-    if response.status_code != 200:
-        raise RuntimeError(
-            f"Google Apps Script mengembalikan HTTP {response.status_code}: "
-            f"{response.text[:500]}"
+    if len(body_bytes) > GOOGLE_SHEETS_MAX_PAYLOAD_BYTES:
+        raise ValueError(
+            f"Payload terlalu besar ({len(body_bytes) / (1024 * 1024):.2f} MiB). "
+            "Ukuran chunk harus diperkecil."
         )
 
-    try:
-        result = response.json()
-    except ValueError:
-        raise RuntimeError(
-            "Respons Google Apps Script bukan JSON. Pastikan URL yang digunakan "
-            "adalah URL deployment Web App yang berakhiran /exec, bukan URL editor."
-        )
+    headers = {"Content-Type": "application/json; charset=utf-8"}
+    retryable_statuses = {408, 429, 500, 502, 503, 504}
+    last_error = None
 
-    if not result.get("ok"):
-        raise RuntimeError(result.get("error", "Google Apps Script gagal memproses permintaan."))
+    for attempt in range(1, max_attempts + 1):
+        response = None
+        try:
+            response = requests.post(
+                config["web_app_url"],
+                data=body_bytes,
+                headers=headers,
+                timeout=(GOOGLE_SHEETS_CONNECT_TIMEOUT, timeout),
+                allow_redirects=True,
+            )
+        except requests.Timeout as exc:
+            # Jangan mengulang payload besar secara membabi buta. Pemanggil
+            # akan mengecilkan chunk lalu mengirim ulang rentang yang sama.
+            raise GoogleSheetsTimeoutError(
+                f"Google Apps Script tidak merespons dalam {timeout} detik. "
+                "Ukuran chunk akan diperkecil otomatis."
+            ) from exc
+        except requests.ConnectionError as exc:
+            last_error = exc
+            if attempt < max_attempts:
+                time.sleep(min(2 ** attempt, 10))
+                continue
+            raise RuntimeError(
+                "Koneksi ke Google Apps Script gagal setelah "
+                f"{max_attempts} percobaan. Detail: {exc}"
+            ) from exc
+        except requests.RequestException as exc:
+            raise RuntimeError(
+                "Tidak dapat mengirim permintaan ke Google Apps Script. "
+                f"Periksa URL Web App dan koneksi internet. Detail: {exc}"
+            ) from exc
 
-    return result
+        if response.status_code in retryable_statuses:
+            status_detail = response.text[:300]
+            if attempt < max_attempts:
+                response.close()
+                time.sleep(min(2 ** attempt, 10))
+                continue
+            raise RuntimeError(
+                "Google Apps Script masih mengalami gangguan setelah "
+                f"{max_attempts} percobaan (HTTP {response.status_code}). "
+                f"Detail: {status_detail}"
+            )
+
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"Google Apps Script mengembalikan HTTP {response.status_code}: "
+                f"{response.text[:500]}"
+            )
+
+        try:
+            result = response.json()
+        except ValueError as exc:
+            raise RuntimeError(
+                "Respons Google Apps Script bukan JSON. Pastikan URL yang digunakan "
+                "adalah URL deployment Web App yang berakhiran /exec, bukan URL editor."
+            ) from exc
+
+        if not result.get("ok"):
+            raise RuntimeError(
+                result.get("error", "Google Apps Script gagal memproses permintaan.")
+            )
+
+        return result
+
+    raise RuntimeError(f"Permintaan Google Apps Script gagal: {last_error}")
 
 
 def _to_sheets_value(value):
@@ -942,29 +1109,71 @@ def _send_dataframe_in_chunks(
     sheet_name,
     frame,
     first_data_row,
-    chunk_size=3000,
     progress_callback=None,
-    completed_chunks=0,
-    total_chunks=1,
+    completed_rows=0,
+    total_rows_all_sheets=1,
 ):
-    """Tulis satu sheet secara bertahap agar payload tidak terlalu besar."""
+    """Kirim tabel dengan chunk adaptif: maksimum 5.000 baris dan 4 MiB.
+
+    Jika request timeout atau payload terlalu besar, ukuran chunk dipotong
+    menjadi setengah dan dicoba kembali pada offset yang sama. Ukuran yang
+    lebih kecil dipertahankan untuk sisa sheet agar tidak mengulang timeout.
+    """
     if frame.empty:
-        return completed_chunks
+        return completed_rows
 
-    rows = _dataframe_to_sheets_rows(frame)
-    for offset in range(0, len(rows), chunk_size):
-        chunk = rows[offset:offset + chunk_size]
+    total_rows = len(frame)
+    offset = 0
+    current_chunk_rows = GOOGLE_SHEETS_MAX_CHUNK_ROWS
+
+    while offset < total_rows:
+        rows_to_send = min(current_chunk_rows, total_rows - offset)
+        chunk_frame = frame.iloc[offset:offset + rows_to_send]
+        chunk = _dataframe_to_sheets_rows(chunk_frame)
         start_row = first_data_row + offset
+        payload = {
+            "action": "write_chunk",
+            "sheet_name": sheet_name,
+            "start_row": start_row,
+            "values": chunk,
+        }
 
-        write_result = _google_sheets_request(
-            config,
-            {
-                "action": "write_chunk",
-                "sheet_name": sheet_name,
-                "start_row": start_row,
-                "values": chunk,
-            },
-        )
+        # Periksa ukuran payload aktual, termasuk nama sheet dan token.
+        encoded_size = len(json.dumps(
+            {**payload, "token": config["api_token"]},
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8"))
+
+        if encoded_size > GOOGLE_SHEETS_MAX_PAYLOAD_BYTES:
+            if current_chunk_rows <= GOOGLE_SHEETS_MIN_CHUNK_ROWS:
+                raise RuntimeError(
+                    f"Payload {sheet_name} masih terlalu besar pada ukuran minimum "
+                    f"{GOOGLE_SHEETS_MIN_CHUNK_ROWS} baris. Periksa panjang teks/deskripsi."
+                )
+            current_chunk_rows = max(
+                GOOGLE_SHEETS_MIN_CHUNK_ROWS,
+                current_chunk_rows // 2,
+            )
+            continue
+
+        try:
+            write_result = _google_sheets_request(config, payload)
+        except GoogleSheetsTimeoutError:
+            if current_chunk_rows <= GOOGLE_SHEETS_MIN_CHUNK_ROWS:
+                raise RuntimeError(
+                    f"Penulisan {sheet_name} tetap timeout pada ukuran minimum "
+                    f"{GOOGLE_SHEETS_MIN_CHUNK_ROWS} baris. Periksa Apps Script Executions "
+                    "dan koneksi Google Sheets."
+                )
+            current_chunk_rows = max(
+                GOOGLE_SHEETS_MIN_CHUNK_ROWS,
+                current_chunk_rows // 2,
+            )
+            time.sleep(3)
+            continue
+
         rows_written = int(write_result.get("rows_written", 0))
         if rows_written != len(chunk):
             raise RuntimeError(
@@ -973,14 +1182,17 @@ def _send_dataframe_in_chunks(
                 f"{rows_written:,} baris."
             )
 
-        completed_chunks += 1
+        offset += rows_written
+        completed_rows += rows_written
+
         if progress_callback:
             progress_callback(
-                min(completed_chunks / max(total_chunks, 1), 1.0),
-                f"Menyimpan {sheet_name}: {min(offset + len(chunk), len(rows)):,} / {len(rows):,} baris",
+                min(completed_rows / max(total_rows_all_sheets, 1), 0.99),
+                f"Menyimpan {sheet_name}: {offset:,} / {total_rows:,} baris "
+                f"(chunk {current_chunk_rows:,})",
             )
 
-    return completed_chunks
+    return completed_rows
 
 
 def sync_results_to_google_sheets(
@@ -992,10 +1204,7 @@ def sync_results_to_google_sheets(
     params,
     progress_callback=None,
 ):
-    """
-    Kirim lima tabel data dan parameter analisis ke template Google Sheets.
-    Header, judul, catatan, dan format template dipertahankan.
-    """
+    """Kirim lima tabel data dan parameter ke template Google Sheets."""
     config = get_google_sheets_config()
     if config is None:
         raise RuntimeError(
@@ -1011,37 +1220,38 @@ def sync_results_to_google_sheets(
         ("GI_Aggregat", gi_df),
         ("FSN", fsn_df),
     ]
-
-    chunk_size = 3000
-    total_chunks = sum(
-        (len(frame) + chunk_size - 1) // chunk_size
-        for _, frame in sheet_frames
-    )
-    total_chunks = max(total_chunks, 1)
+    total_rows_all_sheets = sum(len(frame) for _, frame in sheet_frames)
 
     parameter_payload = {
+        "abc_a_cumulative": float(params["abc_a_kumulatif"]),
+        "abc_b_cumulative": float(params["abc_b_kumulatif"]),
         "level_a_months": float(params["batas_a_bulan"]),
+        "level_b_months": float(params["batas_b_bulan"]),
         "days_per_month": int(params["hari_per_bulan"]),
         "fast_limit": float(params["batas_fast"]),
         "medium_limit": float(params["batas_medium"]),
+        "cost_per_order": float(params["biaya_pemesanan"]),
+        "holding_cost_rate": float(params["biaya_penyimpanan"]),
         "start_date": params["awal_periode"].strftime("%Y-%m-%d"),
         "end_date": params["akhir_periode"].strftime("%Y-%m-%d"),
         "period_months": int(params["periode_bulan"]),
     }
+    row_counts = {name: int(len(frame)) for name, frame in sheet_frames}
 
     if progress_callback:
-        progress_callback(0.0, "Menyiapkan template dan membersihkan hasil sebelumnya...")
+        progress_callback(0.0, "Memeriksa kapasitas spreadsheet dan menyiapkan template...")
 
     begin_result = _google_sheets_request(
         config,
         {
             "action": "begin_sync",
             "parameters": parameter_payload,
+            "row_counts": row_counts,
         },
     )
 
     data_rows = begin_result.get("data_start_rows", {})
-    completed = 0
+    completed_rows = 0
 
     for sheet_name, frame in sheet_frames:
         if sheet_name not in data_rows:
@@ -1049,33 +1259,30 @@ def sync_results_to_google_sheets(
                 f"Apps Script tidak mengembalikan posisi awal data untuk sheet {sheet_name}."
             )
 
-        completed = _send_dataframe_in_chunks(
+        completed_rows = _send_dataframe_in_chunks(
             config=config,
             sheet_name=sheet_name,
             frame=frame,
             first_data_row=int(data_rows[sheet_name]),
-            chunk_size=chunk_size,
             progress_callback=progress_callback,
-            completed_chunks=completed,
-            total_chunks=total_chunks,
+            completed_rows=completed_rows,
+            total_rows_all_sheets=total_rows_all_sheets,
         )
 
     if progress_callback:
-        progress_callback(0.99, "Merapikan format dan menyelesaikan sinkronisasi...")
+        progress_callback(0.995, "Merapikan format dan menyelesaikan sinkronisasi...")
 
     finish_result = _google_sheets_request(
         config,
         {
             "action": "finish_sync",
-            "row_counts": {
-                "RAW_GI": int(len(raw_df)),
-                "Inventory": int(len(inventory_df)),
-                "Kombinasi_MP": int(len(combinations_df)),
-                "GI_Aggregat": int(len(gi_df)),
-                "FSN": int(len(fsn_df)),
-            },
+            "row_counts": row_counts,
         },
     )
+
+    # Sertakan hasil pemeriksaan kapasitas agar pengguna dapat memantau
+    # pertumbuhan spreadsheet dari satu periode ke periode berikutnya.
+    finish_result["capacity"] = begin_result.get("capacity", {})
 
     if progress_callback:
         progress_callback(1.0, "Sinkronisasi selesai.")
@@ -1114,11 +1321,86 @@ with st.sidebar:
     )
     st.divider()
     st.header("Parameter Analisis")
-    level_a_months = st.number_input("Batas Tingkat A (bulan)", min_value=0.1, max_value=24.0, value=1.0, step=0.5)
-    days_per_month = st.number_input("Hari per bulan", min_value=1, max_value=31, value=30, step=1)
-    fast_limit = st.number_input("Batas Fast Moving (kali/tahun)", min_value=0.0, max_value=100.0, value=4.0, step=0.5)
-    medium_limit = st.number_input("Batas Medium Moving (kali/tahun)", min_value=0.0, max_value=100.0, value=2.0, step=0.5)
-    st.caption("Formula klasifikasi mengikuti formula FSN pada workbook sumber. Batas Tingkat A digunakan untuk menghitung batas interval 3x dan 6x.")
+    st.caption(
+        "Nilai awal mengikuti sheet Parameter pada workbook. Ubah hanya parameter "
+        "yang diperlukan. Bagian D tetap mengikuti mekanisme Periode Data yang sudah ada."
+    )
+
+    with st.expander("A. Ambang Tingkat Pemakaian (ABC)", expanded=True):
+        abc_a_pct = st.number_input(
+            "Batas atas kumulatif % Tingkat A",
+            min_value=0.0, max_value=100.0, value=80.0, step=1.0,
+            format="%.1f", key="abc_a_pct",
+            help="Nilai 80 berarti batas kumulatif 80%."
+        )
+        abc_b_pct = st.number_input(
+            "Batas atas kumulatif % Tingkat B",
+            min_value=0.0, max_value=100.0, value=95.0, step=1.0,
+            format="%.1f", key="abc_b_pct",
+            help="Nilai 95 berarti batas kumulatif 95%."
+        )
+
+    with st.expander("B. Ambang Tingkat Ketersediaan (Lead Time)", expanded=True):
+        level_a_months = st.number_input(
+            "Batas Tingkat A (bulan)",
+            min_value=0.1, max_value=24.0, value=1.0, step=0.5,
+            format="%.1f", key="level_a_months"
+        )
+        level_b_months = st.number_input(
+            "Batas Tingkat B (bulan)",
+            min_value=0.1, max_value=36.0, value=3.0, step=0.5,
+            format="%.1f", key="level_b_months"
+        )
+        days_per_month = st.number_input(
+            "Hari per bulan (konversi hari ke bulan)",
+            min_value=1, max_value=31, value=30, step=1,
+            key="days_per_month"
+        )
+
+    with st.expander("C. Ambang Pola Pergerakan (FSN)", expanded=True):
+        fast_limit = st.number_input(
+            "Batas bawah frekuensi Fast Moving (kali/tahun)",
+            min_value=0.0, max_value=100.0, value=4.0, step=0.5,
+            format="%.1f", key="fast_limit"
+        )
+        medium_limit = st.number_input(
+            "Batas bawah frekuensi Medium Moving (kali/tahun)",
+            min_value=0.0, max_value=100.0, value=2.0, step=0.5,
+            format="%.1f", key="medium_limit"
+        )
+
+    with st.expander("E. Parameter SS / ROP / EOQ / Max Stock / RO", expanded=False):
+        cost_per_order = st.number_input(
+            "Biaya per Kali Pemesanan (K), dalam Rp",
+            min_value=0.0, max_value=1_000_000_000_000.0,
+            value=0.05, step=1000.0, format="%.2f",
+            key="cost_per_order",
+            help="Nilai awal 0,05 mengikuti workbook sumber. Ganti dengan biaya aktual per PO dalam Rupiah."
+        )
+        holding_cost_rate = st.number_input(
+            "Persentase Biaya Penyimpanan per Tahun (i)",
+            min_value=0.0, max_value=1.0, value=0.05, step=0.01,
+            format="%.3f", key="holding_cost_rate",
+            help="Masukkan sebagai pecahan: 0,05 berarti 5% per tahun."
+        )
+
+    if abc_a_pct >= abc_b_pct:
+        st.error("Batas Tingkat A harus lebih kecil daripada batas Tingkat B.")
+        st.stop()
+    if level_a_months >= level_b_months:
+        st.error("Batas Lead Time Tingkat A harus lebih kecil daripada Tingkat B.")
+        st.stop()
+    if medium_limit > fast_limit:
+        st.error("Batas Medium Moving tidak boleh lebih besar daripada batas Fast Moving.")
+        st.stop()
+
+    abc_a_cumulative = float(abc_a_pct) / 100.0
+    abc_b_cumulative = float(abc_b_pct) / 100.0
+
+    st.caption(
+        "Catatan: parameter ABC, Lead Time, K, dan i disimpan pada sheet Parameter. "
+        "Perhitungan yang saat ini berjalan di dashboard tetap berfokus pada analisis GI dan FSN."
+    )
 
 if raw_upload is None:
     st.info(
@@ -1176,6 +1458,11 @@ with st.sidebar:
         step=1,
         help="Periode ini digunakan untuk annualisasi frekuensi GI. Untuk meniru workbook sumber, periode Jan 2025 sampai Agustus 2026 adalah 20 bulan.",
     )
+    with st.expander("D. Periode Observasi Data GI", expanded=False):
+        st.caption("Nilai periode ditampilkan mengikuti kontrol Periode Data yang sudah ada.")
+        st.write(f"Awal periode: **{start_date.strftime('%d/%m/%Y')}**")
+        st.write(f"Akhir periode: **{end_date.strftime('%d/%m/%Y')}**")
+        st.write(f"Lama observasi: **{int(period_months)} bulan**")
 
 try:
     with st.spinner("Memuat sumber kombinasi Material + Plant..."):
@@ -1204,6 +1491,11 @@ try:
             fast_limit=float(fast_limit),
             medium_limit=float(medium_limit),
             level_a_months=float(level_a_months),
+            abc_a_cumulative=float(abc_a_cumulative),
+            abc_b_cumulative=float(abc_b_cumulative),
+            level_b_months=float(level_b_months),
+            cost_per_order=float(cost_per_order),
+            holding_cost_rate=float(holding_cost_rate),
         )
 except Exception as exc:
     st.error(f"Proses analisis gagal: {exc}")
@@ -1502,6 +1794,20 @@ with sheets_tab:
                     f"Kombinasi_MP: {len(combinations_result):,}; "
                     f"GI_Aggregat: {len(gi_result):,}; FSN: {len(fsn_result):,}."
                 )
+                capacity = sync_summary.get("capacity", {})
+                if capacity:
+                    used_cells = int(capacity.get("projected_cells", 0))
+                    max_cells = int(capacity.get("max_cells", 0))
+                    usage_pct = float(capacity.get("usage_percent", 0))
+                    st.caption(
+                        f"Proyeksi penggunaan grid Google Sheets: "
+                        f"{used_cells:,} / {max_cells:,} sel ({usage_pct:.2f}%)."
+                    )
+                    if usage_pct >= 85:
+                        st.warning(
+                            "Spreadsheet mendekati batas kapasitas. Pertimbangkan "
+                            "mengarsipkan RAW_GI lama sebelum periode data berikutnya ditambahkan."
+                        )
                 st.link_button("Buka Google Sheets", GOOGLE_SHEETS_URL)
             except Exception as exc:
                 st.error(f"Sinkronisasi gagal: {exc}")
