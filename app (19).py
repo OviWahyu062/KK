@@ -20,8 +20,6 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-APP_DIR = Path(__file__).resolve().parent
-MASTER_PATH = APP_DIR / "master_kombinasi.csv"
 REAL_STATUS = "Real (Pemakaian Aktual)"
 REVERSAL_STATUS = "Reversal - matched"
 CANCELLED_STATUS = "Cancelled by reversal"
@@ -319,25 +317,45 @@ def normalize_master(master: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-@st.cache_data(show_spinner=False)
-def load_bundled_master(path_string: str, file_mtime: float) -> pd.DataFrame:
-    path = Path(path_string)
-    if not path.exists():
-        return pd.DataFrame(columns=["Material", "Plant", "Nama Plant", "Deskripsi Material"])
-    df = pd.read_csv(path, dtype=str, encoding="utf-8-sig")
-    return normalize_master(df)
+def load_master(raw_upload=None) -> tuple[pd.DataFrame, str]:
+    """
+    Tidak ada master kombinasi bawaan di repository.
 
+    Jika file Excel RAW_GI yang diunggah juga memiliki sheet Kombinasi_MP,
+    sheet tersebut dipakai sebagai spine analisis. Jika tidak, Kombinasi_MP
+    dibentuk dari seluruh pasangan unik Material + Plant di file RAW_GI.
+    """
+    if raw_upload is not None and Path(raw_upload.name).suffix.lower() == ".xlsx":
+        try:
+            workbook_bytes = raw_upload.getvalue()
+            workbook = pd.ExcelFile(
+                BytesIO(workbook_bytes),
+                engine="openpyxl",
+            )
+            if "Kombinasi_MP" in workbook.sheet_names:
+                master_raw = read_excel_with_header_detection(
+                    workbook_bytes,
+                    required=False,
+                    master=True,
+                )
+                master = normalize_master(master_raw)
+                if not master.empty:
+                    return master, f"Sheet Kombinasi_MP dari {raw_upload.name}"
+        except Exception:
+            # Workbook mungkin hanya berisi data RAW_GI tanpa sheet master.
+            pass
 
-def load_master(uploaded_master=None) -> tuple[pd.DataFrame, str]:
-    if uploaded_master is not None:
-        master_raw = read_uploaded_table(uploaded_master, required=False, master=True)
-        return normalize_master(master_raw), f"File unggahan: {uploaded_master.name}"
-
-    if MASTER_PATH.exists():
-        master = load_bundled_master(str(MASTER_PATH), MASTER_PATH.stat().st_mtime)
-        return master, "Master bawaan project"
-
-    return pd.DataFrame(columns=["Material", "Plant", "Nama Plant", "Deskripsi Material"]), "Dibentuk dari RAW_GI"
+    return (
+        pd.DataFrame(
+            columns=[
+                "Material",
+                "Plant",
+                "Nama Plant",
+                "Deskripsi Material",
+            ]
+        ),
+        "Dibentuk dari seluruh kombinasi unik RAW_GI",
+    )
 
 
 # ============================================================
@@ -371,9 +389,8 @@ def calculate_results(
         raw_input["Posting Date"].dt.date.between(start_date, end_date)
     ].copy()
 
-    if raw.empty:
-        raise ValueError("Tidak ada transaksi pada rentang Posting Date yang dipilih.")
-
+    # Jika rentang terpilih tidak memiliki transaksi, kombinasi tetap dibentuk
+    # dari master atau seluruh RAW_GI dan akan memperoleh GI = 0 pada periode itu.
     raw["Match Key (Material|Plant)"] = raw["Material"] + "^^" + raw["Plant"]
 
     # Formula Excel RAW_GI kolom K:
@@ -383,7 +400,7 @@ def calculate_results(
         dropna=False,
     )["Nilai GI (Rp)"].transform("sum")
 
-    is_matched_reversal = np.isclose(reservation_sum.to_numpy(dtype=float), 0.0, atol=1e-8)
+    is_matched_reversal = reservation_sum.to_numpy(dtype=float) == 0.0
     is_201 = raw["Movement Type"].eq("201").to_numpy()
     raw["Status GI"] = np.select(
         [is_matched_reversal, is_201],
@@ -391,8 +408,10 @@ def calculate_results(
         default=CANCELLED_STATUS,
     )
 
-    # Metadata transaksi untuk kombinasi yang ditemukan di RAW_GI.
-    raw_meta = raw.groupby(["Material", "Plant"], as_index=False, sort=False).agg(
+    # Bentuk master dinamis dari SELURUH file RAW_GI, bukan hanya tanggal terpilih.
+    # Dengan demikian, kombinasi yang memiliki transaksi di luar periode terpilih
+    # tetap masuk spine dan dapat diklasifikasikan N/S sesuai hasil dalam periode.
+    raw_meta = raw_input.groupby(["Material", "Plant"], as_index=False, sort=False).agg(
         **{
             "Nama Plant": ("Nama Plant", first_nonempty),
             "Deskripsi Material": ("Deskripsi Material", first_nonempty),
@@ -689,15 +708,18 @@ st.markdown(
 
 with st.sidebar:
     st.header("Data Entry")
+    st.caption(
+        "Upload RAW_GI untuk membentuk hasil analisis. Master kombinasi bawaan "
+        "project telah dihapus; master dari workbook sumber hanya digunakan jika diunggah."
+    )
     raw_upload = st.file_uploader(
         "Upload data mentah RAW_GI",
         type=["xlsx", "csv"],
-        help="Wajib memuat sembilan kolom: Material, Deskripsi Material, Plant, Nama Plant, Movement Type, No Reservasi, Posting Date, Qty (GI), dan Nilai GI (Rp).",
-    )
-    master_upload = st.file_uploader(
-        "Master kombinasi (opsional)",
-        type=["xlsx", "csv"],
-        help="Opsional. Jika tidak diunggah, aplikasi menggunakan master_kombinasi.csv yang disertakan dalam project.",
+        help=(
+            "Wajib memuat sembilan kolom RAW_GI. Jika file Excel juga memiliki "
+            "sheet Kombinasi_MP, aplikasi akan membacanya otomatis sebagai master "
+            "agar kombinasi tanpa transaksi tetap dipertahankan."
+        ),
     )
     st.divider()
     st.header("Parameter Analisis")
@@ -757,8 +779,8 @@ with st.sidebar:
     )
 
 try:
-    with st.spinner("Memuat master kombinasi Material + Plant..."):
-        master_df, master_source = load_master(master_upload)
+    with st.spinner("Memuat sumber kombinasi Material + Plant..."):
+        master_df, master_source = load_master(raw_upload)
 except Exception as exc:
     st.error(f"Master kombinasi tidak dapat dibaca: {exc}")
     st.stop()
@@ -784,14 +806,17 @@ raw_combinations = raw_result[["Material", "Plant"]].drop_duplicates().shape[0]
 master_missing_raw = max(0, len(combinations_result) - raw_combinations)
 
 if master_df.empty:
-    st.warning(
-        "Master kombinasi bawaan tidak ditemukan. Kombinasi akan dibentuk dari RAW_GI saja. "
-        "Material + Plant yang tidak memiliki transaksi tidak dapat terdeteksi tanpa master data."
+    st.info(
+        f"Kombinasi_MP dibentuk dinamis dari seluruh pasangan unik Material + Plant "
+        f"pada seluruh file RAW_GI. Tidak ada master kombinasi bawaan dari project. "
+        f"Sumber: {master_source}. Kombinasi yang sama sekali tidak muncul di file "
+        f"RAW_GI hanya dapat diketahui jika sheet Kombinasi_MP dari workbook sumber diunggah."
     )
 else:
     st.success(
         f"Master kombinasi aktif: {len(master_df):,} kombinasi. "
-        f"Sumber: {master_source}. Kombinasi tanpa transaksi pada periode terpilih tetap dipertahankan."
+        f"Sumber: {master_source}. Kombinasi baru dari RAW_GI tetap ditambahkan, "
+        f"dan kombinasi master tanpa transaksi tetap dipertahankan."
     )
 
 st.caption(
@@ -939,7 +964,9 @@ with download_tab:
     st.subheader("Unduh Workbook Analisis")
     st.write(
         "Workbook Excel berisi lima sheet: Parameter, FSN, GI_Aggregat, "
-        "Kombinasi_MP, dan RAW_GI. Struktur baris header mengikuti workbook sumber."
+        "Kombinasi_MP, dan RAW_GI. Perhitungan mengikuti formula workbook sumber. "
+        "Jika master tidak diunggah, Kombinasi_MP dibentuk dari pasangan unik Material + Plant "
+        "di seluruh file RAW_GI."
     )
     st.info(
         f"Workbook akan berisi {len(raw_result):,} transaksi RAW_GI dan "
@@ -963,8 +990,43 @@ with download_tab:
         )
 
 st.divider()
+with st.expander("Rumus dan metode perhitungan yang digunakan"):
+    st.markdown(
+        """
+        **RAW_GI**
+        - Match Key = `Material & "^^" & Plant`.
+        - Status GI = jika `SUMIFS(Nilai GI, No Reservasi, No Reservasi baris, Match Key, Match Key baris) = 0`,
+          maka `Reversal - matched`; jika tidak dan Movement Type = `201`, maka `Real (Pemakaian Aktual)`;
+          selain itu `Cancelled by reversal`.
+        - Jumlah Match = jumlah baris pada GI_Aggregat dengan Match Key yang sama.
+
+        **Kombinasi_MP**
+        - Jika master workbook diunggah, semua pasangan Material + Plant pada sheet `Kombinasi_MP` dipertahankan.
+        - Pasangan baru dari RAW_GI ditambahkan tanpa duplikasi.
+        - Jika master tidak diunggah, daftar dibentuk dari pasangan unik Material + Plant pada seluruh file RAW_GI.
+        - Pasangan yang tidak pernah muncul pada RAW_GI hanya dapat dimasukkan jika tersedia pada master workbook.
+
+        **GI_Aggregat**
+        - Jumlah Transaksi GI = `COUNTIFS(Material, Material baris, Plant, Plant baris)`.
+        - Jumlah Reversal = `COUNTIFS(Material, Material baris, Plant, Plant baris, Movement Type, "202")`.
+        - Total Qty GI (Net) = `-SUMIFS(Qty GI, Material, Material baris, Plant, Plant baris)`.
+        - Total Nilai GI (Net) = `-SUMIFS(Nilai GI, Material, Material baris, Plant, Plant baris)`.
+        - Jumlah Transaksi GI (Net) = `COUNTIFS(Material, Material baris, Plant, Plant baris, Status GI, "Real (Pemakaian Aktual)")`.
+        - Rata-rata Interval (Net, Hari) = jika transaksi net = 0, `periode bulan × 30`; selain itu `(periode bulan × 30) / transaksi net`.
+        - Frekuensi GI Tahunan (Net) = `transaksi net × (12 / periode bulan)`.
+
+        **FSN**
+        - Jumlah Transaksi, frekuensi, dan interval diambil dari GI_Aggregat berdasarkan Material + Plant.
+        - Rata-rata Interval GI (Bulan) = `Rata-rata Interval GI (Hari) / hari per bulan`.
+        - Non Moving jika frekuensi = 0.
+        - Fast Moving jika frekuensi > batas Fast dan interval bulan < batas Tingkat A × 3.
+        - Medium Moving jika frekuensi >= batas Medium dan interval bulan <= batas Tingkat A × 6.
+        - Selain itu Slow Moving.
+        """
+    )
+
 st.caption(
-    "Catatan metode: Status reversal mengikuti SUMIFS Nilai GI berdasarkan No Reservasi + Material^^Plant. "
-    "Frekuensi tahunan = jumlah GI real x (12 / periode observasi). Interval = periode bulan x hari per bulan / jumlah GI real; "
-    "jika tidak ada GI real, interval diisi periode observasi x hari per bulan."
+    "Catatan metode: rumus diimplementasikan sebagai perhitungan Python dan hasilnya ditampilkan sebagai nilai. "
+    "Periode tanggal dipilih pada sidebar. Untuk mereproduksi seluruh spine workbook sumber, unggah workbook "
+    "asli pada kolom Master Kombinasi_MP agar kombinasi tanpa transaksi di RAW_GI tetap disertakan."
 )
